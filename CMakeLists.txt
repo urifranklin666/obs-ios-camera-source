@@ -7,13 +7,16 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_CXX_STANDARD 17)
 
-if (WIN32 OR APPLE)
+if (WIN32 OR APPLE OR UNIX)
     include(external/FindLibObs.cmake)
 endif()
 
-find_package(LibObs REQUIRED)
+# LibObs already found via include(external/FindLibObs.cmake)
 
-find_package(FFmpeg REQUIRED COMPONENTS avcodec avutil)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil)
+set(FFMPEG_INCLUDE_DIRS ${FFMPEG_INCLUDE_DIRS})
+set(FFMPEG_LIBRARIES PkgConfig::FFMPEG)
 # find_ffmpeg_library(avcodec)
 # find_ffmpeg_library(avutil)
 
@@ -148,9 +151,12 @@ if(${HAVE_INOTIFY_H})
 endif()
 
 check_function_exists(stpncpy HAVE_STPNCPY)
+check_function_exists(stpncpy HAVE_STPNCPY)
 if(${HAVE_STPNCPY})
 	add_compile_definitions(libusbmuxd HAVE_STPNCPY)
 endif()
+# glibc provides pselect; force-define to skip the vendored shim
+add_compile_definitions(libusbmuxd HAVE_PSELECT)
 
 add_compile_definitions(libusbmuxd PACKAGE_STRING="obs-ios-camera-plugin")
 
@@ -266,9 +272,13 @@ add_library(obs-ios-camera-source MODULE
 	${obs-ios-camera-source_HEADERS})
 
 
-#find_package(FFmpeg REQUIRED COMPONENTS avcodec avutil)
+#find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil)
+set(FFMPEG_INCLUDE_DIRS ${FFMPEG_INCLUDE_DIRS})
+set(FFMPEG_LIBRARIES PkgConfig::FFMPEG)
 
 include_directories( 
+	"${LIBOBS_INCLUDE_DIR}"
 	"${LIBOBS_INCLUDE_DIR}/../UI/obs-frontend-api"
 	${FFMPEG_INCLUDE_DIRS}
 )
@@ -284,7 +294,7 @@ endif()
 
 
 target_link_libraries(obs-ios-camera-source 
-	libobs
+	${LIBOBS_LIB}
 	portal
 	${FFMPEG_LIBRARIES}
 )

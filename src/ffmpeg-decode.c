@@ -16,7 +16,6 @@
  ******************************************************************************/
 
 #include "ffmpeg-decode.h"
-#include "obs-ffmpeg-compat.h"
 #include <obs-avc.h>
 
 int ffmpeg_decode_init(struct ffmpeg_decode *decode, enum AVCodecID id)
@@ -38,8 +37,6 @@ int ffmpeg_decode_init(struct ffmpeg_decode *decode, enum AVCodecID id)
         return ret;
     }
 
-    if (decode->codec->capabilities & CODEC_CAP_TRUNC)
-        decode->decoder->flags |= CODEC_FLAG_TRUNC;
 
     decode->decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
     decode->decoder->flags2 = AV_CODEC_FLAG2_CHUNKS;
@@ -51,8 +48,7 @@ void ffmpeg_decode_free(struct ffmpeg_decode *decode)
 {
     if (decode->decoder)
     {
-        avcodec_close(decode->decoder);
-        av_free(decode->decoder);
+        avcodec_free_context(&decode->decoder);
     }
 
     if (decode->frame)
@@ -146,7 +142,7 @@ static inline enum speaker_layout convert_speaker_layout(uint8_t channels)
 static inline void copy_data(struct ffmpeg_decode *decode, uint8_t *data,
                              size_t size)
 {
-    size_t new_size = size + INPUT_BUFFER_PADDING_SIZE;
+    size_t new_size = size + AV_INPUT_BUFFER_PADDING_SIZE;
 
     if (decode->packet_size < new_size)
     {
@@ -155,7 +151,7 @@ static inline void copy_data(struct ffmpeg_decode *decode, uint8_t *data,
         decode->packet_size = new_size;
     }
 
-    memset(decode->packet_buffer + size, 0, INPUT_BUFFER_PADDING_SIZE);
+    memset(decode->packet_buffer + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     memcpy(decode->packet_buffer, data, size);
 }
 
@@ -204,7 +200,7 @@ bool ffmpeg_decode_audio(struct ffmpeg_decode *decode,
     audio->samples_per_sec = decode->frame->sample_rate;
     audio->format = convert_sample_format(decode->frame->format);
     audio->speakers =
-    convert_speaker_layout((uint8_t)decode->decoder->channels);
+    convert_speaker_layout((uint8_t)decode->decoder->ch_layout.nb_channels);
 
     audio->frames = decode->frame->nb_samples;
 

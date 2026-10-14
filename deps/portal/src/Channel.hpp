@@ -20,6 +20,8 @@
 
 #include <thread>
 #include <mutex>
+#include <atomic>
+#include <memory>
 #include <usbmuxd.h>
 
 #include "Protocol.hpp"

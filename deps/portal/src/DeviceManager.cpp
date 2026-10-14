@@ -18,6 +18,7 @@
 
 #include "DeviceManager.hpp"
 #include <algorithm>
+#include <cstring>
 #include <set>
 #include <libimobiledevice/libimobiledevice.h>
 #include <libimobiledevice/lockdown.h>
