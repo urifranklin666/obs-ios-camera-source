@@ -40,8 +40,8 @@ public:
 	void connect();
 	void disconnect();
 
-	std::function<void(portal::SimpleDataPacketProtocol::DataPacket packet)>
-		onProcessPacketCallback;
+    void setPacketCallback(std::function<void(portal::SimpleDataPacketProtocol::DataPacket)> callback);
+    void setStreamResetCallback(std::function<void()> callback);
 
 	auto getState() { return deviceConnection->getState(); }
 
@@ -49,7 +49,11 @@ public:
 
 private:
 
-	bool should_reconnect;
+    std::mutex callback_mutex;
+    std::function<void(portal::SimpleDataPacketProtocol::DataPacket)> packet_callback;
+    std::function<void()> stream_reset_callback;
+    std::atomic_bool protocol_failed = false;
+	std::atomic_bool should_reconnect = false;
 
 	// Worker state
 	std::atomic_bool worker_stopping = false;

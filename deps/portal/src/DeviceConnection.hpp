@@ -92,7 +92,7 @@ private:
     
     void setState(State state);
 
-    State _state;
+    std::atomic<State> _state{State::Disconnected};
 
     //dispatch_queue queue;
 

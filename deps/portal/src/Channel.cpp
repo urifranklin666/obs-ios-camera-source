@@ -17,6 +17,7 @@
  */
 
 #include "Channel.hpp"
+#include <algorithm>
 #include <iostream>
 
 namespace portal {
@@ -37,17 +38,18 @@ Channel::~Channel()
 
 bool Channel::start()
 {
-	if (getState() == State::Connected) {
-		return false;
-	}
-
-	running = StartInternalThread();
-
-	if (running == true) {
-		setState(State::Connecting);
-	}
-
-	return running;
+    if (running || _thread.joinable()) return false;
+    // Publish the state before the receiver can run or emit callbacks.
+    running = true;
+    setState(State::Connecting);
+    try {
+        StartInternalThread();
+    } catch (const std::system_error &) {
+        running = false;
+        setState(State::Errored);
+        return false;
+    }
+    return true;
 }
 
 bool Channel::close()
@@ -69,15 +71,18 @@ bool Channel::close()
 	return ret;
 }
 
-bool Channel::send(std::vector<char> data)
+bool Channel::send(const std::vector<char> &data)
 {
-	if (getState() != State::Connected) {
-		return false;
-	}
-
-	uint32_t sentBytes = 0;
-
-	return usbmuxd_send(conn, &data[0], data.size(), &sentBytes);
+    if (getState() != State::Connected) return false;
+    size_t offset = 0;
+    while (offset < data.size()) {
+        uint32_t sent = 0;
+        const uint32_t count = static_cast<uint32_t>(std::min<size_t>(data.size() - offset, UINT32_MAX));
+        const int result = usbmuxd_send(conn, data.data() + offset, count, &sent);
+        if (result != 0 || sent == 0 || sent > count) return false;
+        offset += sent;
+    }
+    return true;
 }
 
 void Channel::setState(State state)
@@ -97,6 +102,9 @@ void Channel::setState(State state)
 /** Returns true if the thread was successfully started, false if there was an error starting the thread */
 bool Channel::StartInternalThread()
 {
+    // The worker acquires this mutex before handling receive errors. Keep it
+    // blocked until its std::thread handle has been fully published.
+    std::lock_guard<std::mutex> lock(worker_mutex);
 	_thread = std::thread(InternalThreadEntryFunc, this);
 	return true;
 }
@@ -105,11 +113,10 @@ bool Channel::StartInternalThread()
 void Channel::WaitForInternalThreadToExit()
 {
     running = false;
-    std::unique_lock<std::mutex> lock(worker_mutex);
+    // The receiver also takes worker_mutex; never hold it while joining.
     if (_thread.joinable()) {
         _thread.join();
     }
-    lock.unlock();
 }
 
 void Channel::StopInternalThread()
@@ -153,7 +160,7 @@ void Channel::InternalThreadEntry()
         } else if (ret == -ETIMEDOUT) {
 
             // Timed out waiting for data.
-            std::cout << "Timed out" << std::endl;
+            portal_log("Receive timed out\n");
             lock.unlock();
 
 		} else {

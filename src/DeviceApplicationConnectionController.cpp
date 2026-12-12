@@ -44,15 +44,18 @@ DeviceApplicationConnectionController::~DeviceApplicationConnectionController()
 		worker_thread.join();
 		worker_thread_active = false;
 	}
+    deviceConnection->disconnect();
 }
 
 void DeviceApplicationConnectionController::start()
 {
-	should_reconnect = true;
-	deviceConnection->setDelegate(shared_from_this());
+    std::lock_guard<std::mutex> lock(worker_mutex);
+    should_reconnect = true;
 
-	// only start the worker thread if it's not already started
-	if (worker_thread_active == false) {
+    // The delegate is installed before the first receiver starts and stays
+    // unchanged while it runs. Repeated start calls only wake the worker.
+    if (!worker_thread.joinable()) {
+        deviceConnection->setDelegate(shared_from_this());
 		worker_thread = std::thread(
 			&DeviceApplicationConnectionController::worker_loop, this);
 		worker_thread_active = true;
@@ -64,24 +67,36 @@ void DeviceApplicationConnectionController::start()
 
 void DeviceApplicationConnectionController::connect()
 {
-	should_reconnect = true;
-	deviceConnection->setDelegate(shared_from_this());
-	worker_condition.notify_all();
+    start();
 }
 
 void DeviceApplicationConnectionController::disconnect()
 {
-	should_reconnect = false;
-	deviceConnection->disconnect();
-	protocol->reset();
+    std::lock_guard<std::mutex> lock(worker_mutex);
+    should_reconnect = false;
+    deviceConnection->disconnect();
+    protocol->reset();
+    protocol_failed = false;
+}
+
+void DeviceApplicationConnectionController::setPacketCallback(
+    std::function<void(portal::SimpleDataPacketProtocol::DataPacket)> callback)
+{
+    std::lock_guard<std::mutex> lock(callback_mutex);
+    packet_callback = std::move(callback);
+}
+
+void DeviceApplicationConnectionController::setStreamResetCallback(std::function<void()> callback)
+{
+    std::lock_guard<std::mutex> lock(callback_mutex);
+    stream_reset_callback = std::move(callback);
 }
 
 void DeviceApplicationConnectionController::processPacket(
-	portal::SimpleDataPacketProtocol::DataPacket packet)
+    portal::SimpleDataPacketProtocol::DataPacket packet)
 {
-	if (onProcessPacketCallback) {
-		onProcessPacketCallback(packet);
-	}
+    std::lock_guard<std::mutex> lock(callback_mutex);
+    if (packet_callback) packet_callback(std::move(packet));
 }
 
 void DeviceApplicationConnectionController::worker_loop()
@@ -89,6 +104,11 @@ void DeviceApplicationConnectionController::worker_loop()
 	while (!worker_stopping) {
 		std::unique_lock<std::mutex> lock(worker_mutex);
 
+        if (worker_stopping) break;
+        if (protocol_failed.exchange(false)) {
+            deviceConnection->disconnect();
+            protocol->reset();
+        }
 		auto state = deviceConnection->getState();
 
 		switch (state) {
@@ -134,7 +154,12 @@ void DeviceApplicationConnectionController::connectionDidChangeState(
 	portal::DeviceConnection::State state)
 {
     UNUSED_PARAMETER(deviceConnection);
-    UNUSED_PARAMETER(state);
+    if (state == portal::DeviceConnection::State::Connecting) {
+        protocol->reset();
+        protocol_failed = false;
+        std::lock_guard<std::mutex> lock(callback_mutex);
+        if (stream_reset_callback) stream_reset_callback();
+    }
 }
 
 void DeviceApplicationConnectionController::connectionDidRecieveData(
@@ -143,9 +168,17 @@ void DeviceApplicationConnectionController::connectionDidRecieveData(
 {
     UNUSED_PARAMETER(deviceConnection);
 
-	auto packets = protocol->processData(data);
-	std::for_each(packets.begin(), packets.end(),
-		      [this](auto packet) { this->processPacket(packet); });
+    if (protocol_failed) return;
+    std::vector<portal::SimpleDataPacketProtocol::DataPacket> packets;
+    try {
+        packets = protocol->processData(data);
+    } catch (const std::runtime_error &error) {
+        blog(LOG_WARNING, "[obs-ios-camera-plugin] Invalid device stream: %s; reconnecting", error.what());
+        protocol_failed = true;
+        worker_condition.notify_all();
+        return;
+    }
+    for (auto &packet : packets) processPacket(std::move(packet));
 }
 
 void DeviceApplicationConnectionController::connectionDidFail(

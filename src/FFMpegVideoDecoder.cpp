@@ -21,164 +21,168 @@
 
 FFMpegVideoDecoder::FFMpegVideoDecoder()
 {
-	memset(&video_frame, 0, sizeof(video_frame));
+    memset(&video_frame, 0, sizeof(video_frame));
 }
 
-FFMpegVideoDecoder::~FFMpegVideoDecoder()
-{
-    this->Shutdown();
-    // Free the video decoder.
-    ffmpeg_decode_free(video_decoder);
-}
-
-void FFMpegVideoDecoder::Init()
-{
-    // Start the thread.
-    this->start();
-}
+FFMpegVideoDecoder::~FFMpegVideoDecoder() { Shutdown(); }
+void FFMpegVideoDecoder::Init() { start(); }
+void FFMpegVideoDecoder::Drain() {}
+void FFMpegVideoDecoder::Shutdown() { mQueue.stop(); join(); }
 
 void FFMpegVideoDecoder::Flush()
 {
-    // Clear the queue
-    while(this->mQueue.size() > 0) {
-        delete this->mQueue.remove();
-    }
-
     std::lock_guard<std::mutex> lock(mMutex);
+    mQueue.clear();
+    generation = mQueue.generation();
+    recovery.reset();
     ffmpeg_decode_flush(video_decoder);
 }
 
-void FFMpegVideoDecoder::Drain()
+void FFMpegVideoDecoder::configureHardware(const std::string &backend)
 {
-    // Drain the queue
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (hardwareBackend == backend) return;
+    hardwareBackend = backend;
+    hardwareFailed = false;
+    mQueue.clear();
+    generation = mQueue.generation();
+    recovery.requireKeyframe();
+    ffmpeg_decode_free(video_decoder);
+    activeBackend = "Waiting for video";
 }
 
-void FFMpegVideoDecoder::Shutdown()
+bool FFMpegVideoDecoder::initializeDecoder(AVCodecID codec)
 {
-    mQueue.stop();
-    this->join();
+    int result = -1;
+    if (!hardwareFailed && hardwareBackend != "software") {
+        if (hardwareBackend == "auto") {
+            // Try only decoder-supported backends, in FFmpeg's preference
+            // order, and stop at the first device that initializes.
+            const AVCodec *decoder = avcodec_find_decoder(codec);
+            for (int i = 0; decoder; ++i) {
+                const AVCodecHWConfig *config = avcodec_get_hw_config(decoder, i);
+                if (!config) break;
+                if (!(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
+                result = ffmpeg_decode_init_hardware(video_decoder, codec, config->device_type);
+                if (result == 0) break;
+            }
+        } else {
+            const auto type = av_hwdevice_find_type_by_name(hardwareBackend.c_str());
+            if (type != AV_HWDEVICE_TYPE_NONE)
+                result = ffmpeg_decode_init_hardware(video_decoder, codec, type);
+        }
+        if (result < 0)
+            blog(LOG_INFO, "FFmpeg: requested %s acceleration unavailable for %s; using software",
+                 hardwareBackend.c_str(), avcodec_get_name(codec));
+    }
+    if (result < 0) result = ffmpeg_decode_init(video_decoder, codec);
+    if (result < 0) {
+        activeBackend = "Decoder initialization failed";
+        return false;
+    }
+    activeBackend = video_decoder->hardware_active
+        ? av_hwdevice_get_type_name(video_decoder->hardware_device_type) : "software";
+    blog(LOG_INFO, "FFmpeg: initialized %s decoder using %s",
+         avcodec_get_name(codec), activeBackend.c_str());
+    return true;
 }
 
 void FFMpegVideoDecoder::Input(std::vector<char> packet, int type, int tag)
 {
-    // Create a new packet item and enqueue it.
-    PacketItem *item = new PacketItem(packet, type, tag);
-    this->mQueue.add(item);
+    if (type == 101 && !packet.empty())
+        mQueue.add(std::move(packet), type, tag, os_gettime_ns());
 }
 
-static const char *ffmpeg_decode_video_name = "obs_camera_ffmpeg_decode_video";
-void FFMpegVideoDecoder::processPacketItem(PacketItem *packetItem)
+DecoderStatus FFMpegVideoDecoder::status()
 {
-	std::lock_guard<std::mutex> lock(mMutex);
-	auto packet = packetItem->getPacket();
-	unsigned char *data = (unsigned char *)packet.data();
-	const enum AVCodecID detected_codec =
-		ffmpeg_detect_video_codec(data, packet.size());
-
-	if (ffmpeg_decode_valid(video_decoder) &&
-	    detected_codec != AV_CODEC_ID_NONE &&
-	    video_decoder->codec->id != detected_codec) {
-		blog(LOG_INFO, "FFmpeg: switching video decoder from %s to %s",
-		     avcodec_get_name(video_decoder->codec->id),
-		     avcodec_get_name(detected_codec));
-		ffmpeg_decode_free(video_decoder);
-	}
-
-	if (!ffmpeg_decode_valid(video_decoder)) {
-		const enum AVCodecID codec = detected_codec != AV_CODEC_ID_NONE
-						      ? detected_codec
-						      : AV_CODEC_ID_H264;
-		int result;
-		if (codec == AV_CODEC_ID_HEVC) {
-			result = ffmpeg_decode_init_hardware(
-				video_decoder, codec, AV_HWDEVICE_TYPE_CUDA);
-		} else {
-			result = ffmpeg_decode_init(video_decoder, codec);
-		}
-
-		if (result < 0) {
-			blog(LOG_WARNING, "Could not initialize %s video decoder",
-			     avcodec_get_name(codec));
-			return;
-		}
-		if (video_decoder->hardware_active) {
-			blog(LOG_INFO,
-			     "FFmpeg: initialized %s video decoder using %s hardware acceleration",
-			     avcodec_get_name(codec),
-			     av_hwdevice_get_type_name(
-				     video_decoder->hardware_device_type));
-		} else {
-			blog(LOG_INFO, "FFmpeg: initialized %s software video decoder",
-			     avcodec_get_name(codec));
-		}
-	}
-
-    if (packetItem->getType() == 101) {
-        profile_start(ffmpeg_decode_video_name);
-
-		bool first = true;
-		bool got_output = false;
-		do {
-			long long ts = (long long)os_gettime_ns();
-			bool success = ffmpeg_decode_video(
-				video_decoder, first ? data : nullptr,
-				first ? packet.size() : 0, &ts, &video_frame,
-				&got_output);
-			first = false;
-			if (!success) {
-				const bool hardware_failed =
-					video_decoder->hardware_active;
-				blog(LOG_WARNING,
-				     "Error decoding %s video packet%s",
-				     avcodec_get_name(video_decoder->codec->id),
-				     hardware_failed
-					     ? "; falling back to software"
-					     : "");
-				if (hardware_failed) {
-					const enum AVCodecID codec =
-						video_decoder->codec->id;
-					ffmpeg_decode_free(video_decoder);
-					ffmpeg_decode_init(video_decoder, codec);
-				}
-				break;
-			}
-			if (got_output && source != nullptr) {
-				video_frame.timestamp = ts >= 0
-							? (uint64_t)ts
-							: os_gettime_ns();
-				obs_source_output_video(source, &video_frame);
-			}
-		} while (got_output);
-
-		profile_end(ffmpeg_decode_video_name);
-	}
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto queue = mQueue.snapshot();
+    return {activeBackend, ffmpeg_decode_valid(video_decoder)
+        ? avcodec_get_name(video_decoder->codec->id) : "unknown",
+        decodedFrames, mQueue.droppedPackets(), queue.count, queue.bytes,
+        queue.oldest_ns, recovery.waitingForKeyframe()};
 }
 
-void *FFMpegVideoDecoder::run() {
-
-    while (shouldStop() == false) {
-
-        PacketItem *item = (PacketItem *)mQueue.remove();
-
-        if (item != NULL) {
-            this->processPacketItem(item);
-            delete item;
-        }
-
-        // Check queue lengths
-
-        const int queueSize = mQueue.size();
-        if (queueSize > 5) {
-            blog(LOG_WARNING, "FFMpeg: Decoding queue overloaded. %d frames behind. Please use a lower quality setting.", queueSize);
-
-            while (mQueue.size() > 0) {
-                PacketItem *item = (PacketItem *)mQueue.remove();
-                if (item != NULL) {
-                    blog(LOG_INFO, "FFMpeg: dropping packet type=%d tag=%d size=%d", item->getType(), item->getTag(), item->size());
-                    delete item;
-                }
-            }
-        }
+void FFMpegVideoDecoder::processPacketItem(PacketItem *item)
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (item->generation != mQueue.generation()) {
+        mQueue.recordDrop();
+        return;
     }
-    return NULL;
+    const uint64_t now = os_gettime_ns();
+    if (now > item->arrival_ns && now - item->arrival_ns > maxLatency.load()) {
+        recovery.requireKeyframe();
+        ffmpeg_decode_flush(video_decoder);
+        mQueue.recordDrop();
+        return;
+    }
+    auto &packet = item->getMutablePacket();
+    const auto info = recovery.prepare(packet, generation != item->generation);
+    generation = item->generation;
+    const AVCodecID codec = info.codec == video::Codec::HEVC ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    if (ffmpeg_decode_valid(video_decoder) && video_decoder->codec->id != codec) {
+        ffmpeg_decode_free(video_decoder);
+        hardwareFailed = false;
+    }
+    if (info.reset) ffmpeg_decode_flush(video_decoder);
+    if (!info.decode) { mQueue.recordDrop(); return; }
+    // Recovery caches standalone SPS/PPS/VPS and prepends them to the
+    // next keyframe. Hardware H.264 decoders reject header-only packets
+    // as "no frame", which would otherwise flush that cached configuration.
+    if (!info.hasPicture) return;
+    // Recovery caches standalone parameter sets and restores them with the
+    // next independent picture. Do not submit header-only packets to a
+    // hardware decoder that expects complete pictures.
+    if (!info.hasPicture) return;
+    if (!ffmpeg_decode_valid(video_decoder) && !initializeDecoder(codec)) {
+        recovery.requireKeyframe();
+        mQueue.recordDrop();
+        return;
+    }
+
+    // A hardware error can retry an independent frame immediately in software.
+    // Dependent frames wait for the next keyframe, retaining parameter sets.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool first = true;
+        bool gotOutput = false;
+        bool retry = false;
+        do {
+            long long timestamp = static_cast<long long>(item->arrival_ns);
+            const bool success = ffmpeg_decode_video(video_decoder,
+                first ? reinterpret_cast<uint8_t *>(packet.data()) : nullptr,
+                first ? packet.size() : 0, &timestamp, &video_frame, &gotOutput);
+            first = false;
+            if (!success) {
+                const bool failedHardware = video_decoder->hardware_active;
+                blog(LOG_WARNING, "FFmpeg: %s decode error%s", avcodec_get_name(codec),
+                     failedHardware ? "; falling back to software" : "");
+                if (failedHardware) {
+                    hardwareFailed = true;
+                    ffmpeg_decode_free(video_decoder);
+                    retry = initializeDecoder(codec) && info.keyframe && attempt == 0;
+                    if (retry) recovery.prepare(packet, true);
+                } else {
+                    ffmpeg_decode_flush(video_decoder);
+                }
+                if (!retry) { recovery.requireKeyframe(); mQueue.recordDrop(); }
+                break;
+            }
+            if (gotOutput && source) {
+                video_frame.timestamp = timestamp >= 0 ? uint64_t(timestamp) : item->arrival_ns;
+                obs_source_output_video(source, &video_frame);
+                ++decodedFrames;
+            }
+        } while (gotOutput);
+        if (!retry) break;
+    }
+}
+
+void *FFMpegVideoDecoder::run()
+{
+    while (!shouldStop()) {
+        auto item = mQueue.remove();
+        if (item) processPacketItem(item.get());
+    }
+    return nullptr;
 }

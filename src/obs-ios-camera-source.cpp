@@ -17,6 +17,8 @@
  */
 
 #include "obs-ios-camera-source.h"
+#include <sstream>
+#include <util/platform.h>
 
 #define TEXT_INPUT_NAME obs_module_text("OBSIOSCamera.Title")
 #define SETTING_DEVICE_UUID "setting_device_uuid"
@@ -24,6 +26,7 @@
 #define SETTING_PROP_LATENCY "latency"
 #define SETTING_PROP_LATENCY_NORMAL 0
 #define SETTING_PROP_LATENCY_LOW 1
+#define SETTING_PROP_DECODER_BACKEND "video_decoder_backend"
 #define SETTING_PROP_HARDWARE_DECODER "setting_use_hw_decoder"
 #define SETTING_PROP_DISCONNECT_ON_INACTIVE "setting_disconnect_on_inactive"
 
@@ -31,11 +34,7 @@ IOSCameraInput::IOSCameraInput(obs_source_t *source_, obs_data_t *settings)
 	: deviceManager(), source(source_), settings(settings)
 {
 	blog(LOG_INFO, "Creating instance of plugin!");
-
-#ifdef __APPLE__
-	videoToolboxVideoDecoder.source = source_;
-	videoToolboxVideoDecoder.Init();
-#endif
+    obs_data_addref(settings);
 
 	ffmpegVideoDecoder.source = source_;
 	ffmpegVideoDecoder.Init();
@@ -43,10 +42,10 @@ IOSCameraInput::IOSCameraInput(obs_source_t *source_, obs_data_t *settings)
 	audioDecoder.source = source_;
 	audioDecoder.Init();
 
-	videoDecoder = &ffmpegVideoDecoder;
-
 	state = State();
-	active = true;
+    // Inactive scenes must not open a second stream to the same phone.
+    // OBS calls activate() when this source enters the active scene.
+    active = obs_source_active(source_);
 	loadSettings(settings);
 
 	deviceManager.onDeviceManagerDidUpdateDeviceListCallback =
@@ -72,6 +71,7 @@ IOSCameraInput::IOSCameraInput(obs_source_t *source_, obs_data_t *settings)
 void IOSCameraInput::deviceManagerDidUpdateDeviceList(
 	std::map<std::string, portal::Device::shared_ptr> devices)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
 	blog(LOG_INFO, "Updated device list");
 	auto cameraDevices = devicesFromPortal(devices);
 	state.devices = cameraDevices;
@@ -92,9 +92,10 @@ void IOSCameraInput::deviceManagerDidUpdateDeviceList(
 
 		auto isFirstTimeConnectingToDevice = state.selectedDeviceUUID ==
 						     std::nullopt;
-		auto isDeviceConnected =
-			connectionControllers[device.uuid]->getState() ==
-			portal::DeviceConnection::State::Connected;
+        const auto controller = connectionControllers.find(device.uuid);
+        const bool isDeviceConnected = controller != connectionControllers.end() &&
+            controller->second && controller->second->getState() ==
+                portal::DeviceConnection::State::Connected;
 
 		auto isThisDeviceTheSameAsLastConnectedDevice =
 			device.uuid.compare(
@@ -128,6 +129,7 @@ void IOSCameraInput::deviceManagerDidChangeState(
 
 void IOSCameraInput::deviceManagerDidAddDevice(portal::Device::shared_ptr device)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
 	std::cout << "Did Add device " << device->uuid() << std::endl;
 
 	// Create the connection, and the connection manager, but don't start anything just yet
@@ -140,14 +142,15 @@ void IOSCameraInput::deviceManagerDidAddDevice(portal::Device::shared_ptr device
 
 	// Setup the callbacks
 
-	deviceConnectionController->onProcessPacketCallback = [this](auto packet) {
+	deviceConnectionController->setPacketCallback([this](auto packet) {
 		try {
 			switch (packet.type) {
 			case 101: // Video Packet
-				this->videoDecoder->Input(packet.data, packet.type, packet.tag);
+				this->ffmpegVideoDecoder.Input(std::move(packet.data), packet.type, packet.tag);
 				break;
 			case 102: // Audio Packet
-				this->audioDecoder.Input(packet.data, packet.type, packet.tag);
+				this->audioDecoder.Input(std::move(packet.data), packet.type, packet.tag);
+                break;
 			default:
 				break;
 			}
@@ -159,36 +162,50 @@ void IOSCameraInput::deviceManagerDidAddDevice(portal::Device::shared_ptr device
 			// This also doesn't happen _all_ the time. Which makes this 'fun'..
 			blog(LOG_INFO, "Exception caught...");
 		}
-	};
+    });
+    deviceConnectionController->setStreamResetCallback([this] {
+        ffmpegVideoDecoder.Flush();
+        audioDecoder.Flush();
+    });
 }
 
 void IOSCameraInput::deviceManagerDidRemoveDevice(
 	portal::Device::shared_ptr device)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
 	std::cout << "Did Remove device " << device->uuid() << std::endl;
 
-	if (auto deviceConnectionController =
-		    connectionControllers[device->uuid()]) {
-		deviceConnectionController->disconnect();
-		connectionControllers[device->uuid()] = nullptr;
-	}
+    auto it = connectionControllers.find(device->uuid());
+    if (it != connectionControllers.end()) {
+        if (it->second) {
+            it->second->setPacketCallback(nullptr);
+            it->second->setStreamResetCallback(nullptr);
+            it->second->disconnect();
+        }
+        connectionControllers.erase(it);
+        if (state.selectedDeviceUUID == device->uuid()) resetDecoder();
+    }
 }
 
 IOSCameraInput ::~IOSCameraInput()
 {
+    deviceManager.stop();
 	deviceManager.onDeviceManagerDidUpdateDeviceListCallback = nullptr;
 	deviceManager.onDeviceManagerDidChangeStateCallback = nullptr;
 	deviceManager.onDeviceManagerDidAddDeviceCallback = nullptr;
 	deviceManager.onDeviceManagerDidRemoveDeviceCallback = nullptr;
-	deviceManager.stop();
 	for (auto &[uuid, controller] : connectionControllers) {
 		UNUSED_PARAMETER(uuid);
 		if (controller) {
-			controller->onProcessPacketCallback = nullptr;
+			controller->setPacketCallback(nullptr);
+            controller->setStreamResetCallback(nullptr);
 			controller->disconnect();
 		}
 	}
 	connectionControllers.clear();
+    ffmpegVideoDecoder.Shutdown();
+    audioDecoder.Shutdown();
+    obs_data_release(settings);
 }
 
 void IOSCameraInput::activate()
@@ -209,11 +226,11 @@ void IOSCameraInput::deactivate()
 
 void IOSCameraInput::loadSettings(obs_data_t *settings)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
 	disconnectOnInactive = obs_data_get_bool(
 		settings, SETTING_PROP_DISCONNECT_ON_INACTIVE);
 
 	auto device_uuid = obs_data_get_string(settings, SETTING_DEVICE_UUID);
-	state.selectedDeviceUUID = device_uuid;
 
 	blog(LOG_INFO, "Loaded Settings");
 
@@ -222,9 +239,10 @@ void IOSCameraInput::loadSettings(obs_data_t *settings)
 
 void IOSCameraInput::setDeviceUUID(std::string uuid)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
 	state.lastSelectedDeviceUUID = state.selectedDeviceUUID;
 
-	if (uuid == SETTING_DEVICE_UUID_NONE_VALUE) {
+	if (uuid.empty() || uuid == SETTING_DEVICE_UUID_NONE_VALUE) {
 		state.selectedDeviceUUID = std::nullopt;
 	} else {
 		state.selectedDeviceUUID = uuid;
@@ -242,9 +260,7 @@ void IOSCameraInput::resetDecoder()
 {
 	// flush the decoders
 	ffmpegVideoDecoder.Flush();
-#ifdef __APPLE__
-	videoToolboxVideoDecoder.Flush();
-#endif
+    audioDecoder.Flush();
 
 	// Clear the video frame when a setting changes
 	obs_source_output_video(source, NULL);
@@ -252,6 +268,7 @@ void IOSCameraInput::resetDecoder()
 
 void IOSCameraInput::connectToDevice(bool force)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
 	blog(LOG_DEBUG, "Connecting to device: %s",
 	     state.selectedDeviceUUID.value_or("none").c_str());
 
@@ -314,6 +331,49 @@ void IOSCameraInput::connectToDevice(bool force)
     }
 }
 
+std::string IOSCameraInput::statusText()
+{
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    const char *connection = "No device selected";
+    if (state.selectedDeviceUUID) {
+        connection = "Device unavailable";
+        auto it = connectionControllers.find(*state.selectedDeviceUUID);
+        if (it != connectionControllers.end() && it->second) {
+            switch (it->second->getState()) {
+            case portal::DeviceConnection::State::Disconnected: connection = "Disconnected"; break;
+            case portal::DeviceConnection::State::Connecting: connection = "Connecting (open the camera app)"; break;
+            case portal::DeviceConnection::State::Connected: connection = "Connected"; break;
+            case portal::DeviceConnection::State::FailedToConnect: connection = "Connection failed (check app and trust prompt)"; break;
+            case portal::DeviceConnection::State::Errored: connection = "Connection lost; reconnecting"; break;
+            }
+        }
+    }
+    const auto video = ffmpegVideoDecoder.status();
+    const auto audio = audioDecoder.status();
+    const uint64_t now = os_gettime_ns();
+    auto ageMs = [now](uint64_t oldest) { return oldest && now > oldest ? (now - oldest) / 1000000 : 0; };
+    std::ostringstream text;
+    text << "Connection: " << connection
+         << "<br>Video: " << video.codec << " / " << video.backend
+         << (video.waitingForKeyframe ? " (waiting for keyframe)" : "")
+         << "<br>Video buffer: " << video.queued << " packets, " << video.bytes / 1024
+         << " KiB, oldest " << ageMs(video.oldest_ns) << " ms; decoded " << video.decoded
+         << ", dropped " << video.dropped
+         << "<br>Audio buffer: " << audio.queued << " packets, " << audio.bytes / 1024
+         << " KiB, oldest " << ageMs(audio.oldest_ns) << " ms; decoded " << audio.decoded
+         << ", dropped " << audio.dropped
+         << "<br>Snapshot; click Refresh Status to update.";
+    return text.str();
+}
+
+static bool refresh_status(obs_properties_t *props, obs_property_t *, void *data)
+{
+    auto *input = reinterpret_cast<IOSCameraInput *>(data);
+    auto *status = obs_properties_get(props, "stream_status");
+    obs_property_set_description(status, input ? input->statusText().c_str() : "Source unavailable");
+    return true;
+}
+
 // Settings configuration
 
 static bool refresh_devices(obs_properties_t *props, obs_property_t *p,
@@ -322,6 +382,8 @@ static bool refresh_devices(obs_properties_t *props, obs_property_t *p,
 	UNUSED_PARAMETER(p);
 
 	auto cameraInput = reinterpret_cast<IOSCameraInput *>(data);
+    if (!cameraInput) return false;
+    std::lock_guard<std::recursive_mutex> lock(cameraInput->stateMutex);
 
 	obs_property_t *dev_list = obs_properties_get(props, SETTING_DEVICE_UUID);
 	obs_property_list_clear(dev_list);
@@ -438,11 +500,22 @@ static obs_properties_t *GetIOSCameraProperties(void *data)
 		obs_module_text("OBSIOSCamera.Settings.Latency.Low"),
 		SETTING_PROP_LATENCY_LOW);
 
-#ifdef __APPLE__
-	obs_properties_add_bool(
-		ppts, SETTING_PROP_HARDWARE_DECODER,
-		obs_module_text("OBSIOSCamera.Settings.UseHardwareDecoder"));
-#endif
+    auto *decoder = obs_properties_add_list(ppts, SETTING_PROP_DECODER_BACKEND,
+        "Video Decoder", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+    obs_property_list_add_string(decoder, "Automatic", "auto");
+    obs_property_list_add_string(decoder, "Software", "software");
+    auto type = AV_HWDEVICE_TYPE_NONE;
+    while ((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE) {
+        const char *name = av_hwdevice_get_type_name(type);
+        obs_property_list_add_string(decoder, name, name);
+    }
+    obs_property_set_long_description(decoder,
+        "Hardware availability depends on your GPU and drivers. Unavailable or failing hardware falls back to software.");
+
+    obs_properties_add_text(ppts, "stream_status", "Stream Status", OBS_TEXT_INFO);
+    obs_properties_add_button2(ppts, "refresh_status", "Refresh Status", refresh_status, data);
+    refresh_status(ppts, nullptr, data);
+
 
 	obs_properties_add_bool(
 		ppts, SETTING_PROP_DISCONNECT_ON_INACTIVE,
@@ -454,6 +527,7 @@ static obs_properties_t *GetIOSCameraProperties(void *data)
 static void GetIOSCameraDefaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, SETTING_DEVICE_UUID, "");
+    obs_data_set_default_string(settings, SETTING_PROP_DECODER_BACKEND, "auto");
 	obs_data_set_default_int(settings, SETTING_PROP_LATENCY,
 				 SETTING_PROP_LATENCY_LOW);
 #ifdef __APPLE__
@@ -461,7 +535,7 @@ static void GetIOSCameraDefaults(obs_data_t *settings)
 				  false);
 #endif
 	obs_data_set_default_bool(settings, SETTING_PROP_DISCONNECT_ON_INACTIVE,
-				  false);
+				  true);
 }
 
 static void SaveIOSCameraInput(void *data, obs_data_t *settings)
@@ -473,29 +547,31 @@ static void SaveIOSCameraInput(void *data, obs_data_t *settings)
 static void UpdateIOSCameraInput(void *data, obs_data_t *settings)
 {
 	IOSCameraInput *input = reinterpret_cast<IOSCameraInput *>(data);
-
-	// Connect to the device
-	auto uuid = obs_data_get_string(settings, SETTING_DEVICE_UUID);
-	input->setDeviceUUID(uuid);
+    std::lock_guard<std::recursive_mutex> lock(input->stateMutex);
 
 	const bool is_unbuffered =
 		(obs_data_get_int(settings, SETTING_PROP_LATENCY) ==
 		 SETTING_PROP_LATENCY_LOW);
 	obs_source_set_async_unbuffered(input->source, is_unbuffered);
 
+    std::string backend = obs_data_get_string(settings, SETTING_PROP_DECODER_BACKEND);
 #ifdef __APPLE__
-	bool useHardwareDecoder =
-		obs_data_get_bool(settings, SETTING_PROP_HARDWARE_DECODER);
-
-	if (useHardwareDecoder) {
-		input->videoDecoder = &input->videoToolboxVideoDecoder;
-	} else {
-		input->videoDecoder = &input->ffmpegVideoDecoder;
-	}
+    // Migrate the old macOS checkbox to FFmpeg's VideoToolbox backend, which
+    // also supports HEVC and the shared buffering/recovery path.
+    if (!obs_data_has_user_value(settings, SETTING_PROP_DECODER_BACKEND) &&
+        obs_data_get_bool(settings, SETTING_PROP_HARDWARE_DECODER)) {
+        backend = "videotoolbox";
+        obs_data_set_string(settings, SETTING_PROP_DECODER_BACKEND, backend.c_str());
+    }
 #endif
+    if (backend.empty()) backend = "auto";
+    input->ffmpegVideoDecoder.configureHardware(backend);
+    input->ffmpegVideoDecoder.setMaxLatency(is_unbuffered ? 250000000ULL : 500000000ULL);
+
 
 	input->disconnectOnInactive = obs_data_get_bool(
 		settings, SETTING_PROP_DISCONNECT_ON_INACTIVE);
+    input->setDeviceUUID(obs_data_get_string(settings, SETTING_DEVICE_UUID));
 }
 
 void RegisterIOSCameraSource()

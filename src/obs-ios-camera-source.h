@@ -34,9 +34,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "FFMpegVideoDecoder.h"
 #include "FFMpegAudioDecoder.h"
-#ifdef __APPLE__
-#include "VideoToolboxVideoDecoder.h"
-#endif
 
 #define blog(level, msg, ...) blog(level, "[obs-ios-camera-plugin] " msg, ##__VA_ARGS__)
 
@@ -53,6 +50,7 @@ public:
 	void setDeviceUUID(std::string uuid);
 	void reconnectToDevice();
 	void resetDecoder();
+    std::string statusText();
 	void connectToDevice(bool force);
 
 	struct MobileCameraDevice {
@@ -67,6 +65,7 @@ public:
 	};
 
 	State state;
+    std::recursive_mutex stateMutex;
 
 	std::map<std::string,
 		 std::shared_ptr<DeviceApplicationConnectionController>>
@@ -80,10 +79,6 @@ public:
 	std::atomic_bool active = false;
 	std::atomic_bool disconnectOnInactive = false;
 
-	VideoDecoder *videoDecoder;
-#ifdef __APPLE__
-	VideoToolboxDecoder videoToolboxVideoDecoder;
-#endif
 	FFMpegVideoDecoder ffmpegVideoDecoder;
 	FFMpegAudioDecoder audioDecoder;
 

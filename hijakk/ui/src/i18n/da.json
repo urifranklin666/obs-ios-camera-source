@@ -1,0 +1,16 @@
+{
+    "Camera live": "Kameraet sender",
+    "Waiting for iPhone video": "Venter på video fra iPhone",
+    "Camera stopped": "Kameraet er stoppet",
+    "Select HiJakk in your video app.": "Vælg HiJakk i din videoapp.",
+    "Set up the HiJakk virtual webcam to get started.": "Konfigurer det virtuelle HiJakk-webkamera.",
+    "Connect your iPhone and open Camera for OBS Studio.": "Tilslut din iPhone, og åbn Camera for OBS Studio.",
+    "Keyboard shortcuts": "Tastaturgenveje",
+    "Stop camera": "Stop kamera",
+    "Start camera": "Start kamera",
+    "Space  ·  Start or stop camera": "Space  ·  Start eller stop kameraet",
+    "Q  ·  Close window": "Q  ·  Luk vinduet",
+    "The HiJakk webcam is missing. Run the setup commands in the README.": "HiJakk-webkameraet mangler. Kør kommandoerne i README-filen.",
+    "You do not have permission to write to %1.": "Du har ikke tilladelse til at skrive til %1.",
+    "The HiJakk receiver or FFmpeg is missing.": "HiJakk-modtageren eller FFmpeg mangler."
+}

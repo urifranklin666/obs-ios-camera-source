@@ -23,6 +23,8 @@
 #include "VideoDecoder.h"
 #include "ffmpeg-decode.h"
 #include "Queue.hpp"
+#include "VideoRecovery.hpp"
+#include "DecoderStatus.hpp"
 #include "Thread.hpp"
 
 class Decoder {
@@ -54,6 +56,9 @@ public:
 	~FFMpegVideoDecoder();
 
 	void Init() override;
+    void configureHardware(const std::string &backend);
+    void setMaxLatency(uint64_t ns) { maxLatency = ns; }
+    DecoderStatus status();
 
 	void Input(std::vector<char> packet, int type, int tag) override;
 
@@ -77,7 +82,15 @@ private:
 
 	void processPacketItem(PacketItem *packetItem);
 
-	WorkQueue<PacketItem *> mQueue;
+    PacketQueue mQueue;
+    video::Recovery recovery;
+    uint64_t generation = 0;
+    std::atomic<uint64_t> maxLatency{250000000};
+    uint64_t decodedFrames = 0;
+    std::string hardwareBackend = "auto";
+    std::string activeBackend = "Waiting for video";
+    bool hardwareFailed = false;
+    bool initializeDecoder(AVCodecID codec);
 
 	Decoder video_decoder;
 	std::weak_ptr<Delegate> delegate;

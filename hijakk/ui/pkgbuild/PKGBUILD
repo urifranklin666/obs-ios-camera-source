@@ -1,0 +1,25 @@
+pkgname=hijakk
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='Use an iPhone as a Linux webcam over USB'
+arch=('x86_64' 'aarch64')
+license=('GPL-2.0-or-later')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'python' 'ffmpeg' 'libimobiledevice' 'usbmuxd' 'v4l2loopback-utils')
+makedepends=('gcc' 'make')
+optdepends=('v4l2loopback-dkms: virtual webcam kernel module')
+options=('!debug')
+source=()
+sha256sums=()
+
+build() {
+    "$startdir/../bin/build"
+}
+
+package() {
+    install -Dm755 "$startdir/../build/hijakk" "$pkgdir/usr/bin/hijakk"
+    install -Dm755 "$startdir/../../hijakk" "$pkgdir/usr/lib/hijakk/receiver"
+    install -Dm644 "$startdir/hijakk.desktop" "$pkgdir/usr/share/applications/hijakk.desktop"
+    install -Dm644 "$startdir/hijakk.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/hijakk.svg"
+    install -Dm644 "$startdir/../preview.png" "$pkgdir/usr/share/doc/hijakk/ui/preview.png"
+    install -Dm644 "$startdir/../../README.md" "$pkgdir/usr/share/doc/hijakk/README.md"
+}

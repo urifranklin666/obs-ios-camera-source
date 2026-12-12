@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p build
+cd build
+qmake6 ../hijakk.pro
+make -j"$(nproc)"

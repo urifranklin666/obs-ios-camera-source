@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Receive an iPhone camera stream over USB and publish it as HiJakk."""
+
+import argparse
+from contextlib import contextmanager
+import ctypes as ct
+from ctypes.util import find_library
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+HEADER = struct.Struct("!IIII")
+MAX_PAYLOAD = 16 * 1024 * 1024
+VIDEO_PACKET = 101
+CAMERA_PORT = 2345
+NAL_PREFIX = re.compile(rb"\x00\x00(?:\x00)?\x01")
+DEFAULT_SIZE = (1920, 1080)
+
+
+def load_usb_library():
+    name = find_library("imobiledevice-1.0")
+    if not name:
+        raise RuntimeError("Install libimobiledevice to connect to the iPhone")
+    library = ct.CDLL(name)
+    pointer = ct.c_void_p
+    signatures = {
+        "idevice_new": (ct.POINTER(pointer), ct.c_char_p),
+        "idevice_connect": (pointer, ct.c_uint16, ct.POINTER(pointer)),
+        "idevice_connection_get_fd": (pointer, ct.POINTER(ct.c_int)),
+        "idevice_disconnect": (pointer,),
+        "idevice_free": (pointer,),
+    }
+    for name, types in signatures.items():
+        function = getattr(library, name)
+        function.argtypes = types
+        function.restype = ct.c_int
+    return library
+
+
+@contextmanager
+def camera_socket(library, udid):
+    device = ct.c_void_p()
+    connection = ct.c_void_p()
+    if library.idevice_new(ct.byref(device), udid.encode() if udid else None):
+        raise OSError("No matching USB iPhone. Connect and trust it.")
+    try:
+        if library.idevice_connect(device, CAMERA_PORT, ct.byref(connection)):
+            raise OSError("Open the Camera for OBS Studio app on the iPhone.")
+        try:
+            fd = ct.c_int()
+            if library.idevice_connection_get_fd(connection, ct.byref(fd)):
+                raise OSError("Could not open the iPhone stream socket.")
+            with socket.fromfd(fd.value, socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+                stream.settimeout(8)
+                yield stream
+        finally:
+            library.idevice_disconnect(connection)
+    finally:
+        library.idevice_free(device)
+
+
+def read_exact(stream, size):
+    data = bytearray(size)
+    remaining = memoryview(data)
+    while remaining:
+        count = stream.recv_into(remaining)
+        if not count:
+            raise EOFError("iPhone closed the stream")
+        remaining = remaining[count:]
+    return data
+
+
+def video_packets(stream):
+    while True:
+        _, packet_type, _, size = HEADER.unpack(read_exact(stream, HEADER.size))
+        if size > MAX_PAYLOAD:
+            raise ValueError("iPhone packet exceeds the 16 MiB limit")
+        payload = read_exact(stream, size)
+        if packet_type == VIDEO_PACKET and payload:
+            yield payload
+
+
+def detect_codec(payload):
+    h264 = False
+    for match in NAL_PREFIX.finditer(payload):
+        offset = match.end()
+        if offset >= len(payload):
+            continue
+        first = payload[offset]
+        if first & 0x80:
+            continue
+        if (offset + 1 < len(payload) and not first & 1
+                and 32 <= first >> 1 <= 34 and 0 < payload[offset + 1] < 8):
+            return "hevc"
+        h264 |= first & 31 == 7
+    return "h264" if h264 else None
+
+
+def parse_size(text):
+    match = re.fullmatch(r"(\d+)[xX×](\d+)", text)
+    if not match:
+        raise argparse.ArgumentTypeError("use WIDTHxHEIGHT, for example 1920x1080")
+    width, height = int(match[1]), int(match[2])
+    if width < 2 or height < 2 or width % 2 or height % 2:
+        raise argparse.ArgumentTypeError("width and height must be even numbers")
+    return width, height
+
+
+def video_filters(size):
+    # Keep webcam dimensions stable if the phone rotates or changes resolution.
+    width, height = size
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    )
+
+
+def start_writer(codec, output, size=DEFAULT_SIZE):
+    filters = video_filters(size)
+    return subprocess.Popen([
+        "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin",
+        "-probesize", "32768", "-analyzeduration", "100000", "-flags", "low_delay",
+        "-f", codec, "-i", "pipe:0", "-an", "-vf", filters,
+        "-pix_fmt", "yuv420p", "-threads", "2", "-f", "v4l2", str(output),
+    ], stdin=subprocess.PIPE, bufsize=0)
+
+
+def stop_writer(writer):
+    writer.terminate()
+    try:
+        writer.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        writer.kill()
+        writer.wait()
+    finally:
+        writer.stdin.close()
+
+
+def publish(stream, output, size=DEFAULT_SIZE):
+    writer = None
+    codec = None
+    try:
+        for packet in video_packets(stream):
+            detected = detect_codec(packet)
+            if detected and detected != codec:
+                if writer:
+                    stop_writer(writer)
+                    writer = None
+                writer = start_writer(detected, output, size)
+                codec = detected
+                print(f"Receiving {codec.upper()} from iPhone → {output}", file=sys.stderr)
+            if writer:
+                pending = memoryview(packet)
+                while pending:
+                    pending = pending[writer.stdin.write(pending):]
+    finally:
+        if writer:
+            stop_writer(writer)
+
+
+def find_camera():
+    for name in sorted(Path("/sys/devices/virtual/video4linux").glob("video*/name")):
+        if name.read_text().strip() == "HiJakk":
+            return Path("/dev") / name.parent.name
+    raise RuntimeError("HiJakk webcam is missing. See hijakk/README.md for setup.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--udid", help="select an iPhone by USB device ID")
+    parser.add_argument(
+        "--size", type=parse_size, default=DEFAULT_SIZE, metavar="WIDTHxHEIGHT",
+        help="webcam resolution (default: %dx%d)" % DEFAULT_SIZE,
+    )
+    args = parser.parse_args()
+    try:
+        output = find_camera()
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("Install FFmpeg to publish webcam video")
+        library = load_usb_library()
+    except (OSError, RuntimeError) as error:
+        parser.exit(1, f"HiJakk: {error}\n")
+
+    last_error = None
+    while True:
+        try:
+            with camera_socket(library, args.udid) as stream:
+                publish(stream, output, args.size)
+        except (OSError, EOFError, ValueError) as error:
+            message = str(error)
+            if message != last_error:
+                print(f"HiJakk: {message} Retrying over USB.", file=sys.stderr)
+            last_error = message
+            time.sleep(2)
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

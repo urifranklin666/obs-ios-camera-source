@@ -20,6 +20,9 @@
 #define PORTAL_SIMPLE_DATA_PACKET_PROTOCOL_H
 
 #include <vector>
+#include <cstdint>
+#include <stdexcept>
+#include <mutex>
 #include <memory>
 
 #include "logging.h"
@@ -49,6 +52,8 @@ namespace portal
 class SimpleDataPacketProtocol
 	    : public std::enable_shared_from_this<SimpleDataPacketProtocol> {
     public:
+        static constexpr size_t MAX_PAYLOAD_SIZE = 16 * 1024 * 1024;
+
 	    struct DataPacket {
 		    uint32_t version;
 		    uint32_t type;
@@ -64,11 +69,13 @@ class SimpleDataPacketProtocol
 		    return shared_from_this();
 	    }
 
-	    std::vector<DataPacket> processData(std::vector<char> data);
+	    std::vector<DataPacket> processData(const std::vector<char> &data);
 
 	    void reset();
 
     private:
+        std::mutex mutex;
+        bool failed = false;
 	    std::vector<char> buffer;
     };
     } // namespace portal

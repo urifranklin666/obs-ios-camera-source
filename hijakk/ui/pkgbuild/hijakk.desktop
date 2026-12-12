@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=HiJakk
+Name[da]=HiJakk
+Comment=Use an iPhone as a USB webcam
+Comment[da]=Brug en iPhone som USB-webkamera
+Exec=hijakk
+Icon=hijakk
+Terminal=false
+Categories=AudioVideo;Video;
+StartupWMClass=hijakk

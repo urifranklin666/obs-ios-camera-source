@@ -60,7 +60,7 @@ public:
 	bool start();
 	bool close();
 
-	bool send(std::vector<char> data);
+	bool send(const std::vector<char> &data);
 
 	std::shared_ptr<Channel> getptr() { return shared_from_this(); }
 
@@ -78,7 +78,7 @@ private:
 	void setState(State state);
 	State getState() { return _state; };
 
-	State _state;
+	std::atomic<State> _state{State::Disconnected};
 
 	std::weak_ptr<Delegate> delegate;
 

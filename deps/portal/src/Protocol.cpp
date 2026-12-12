@@ -17,6 +17,7 @@
  */
 
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 
@@ -42,61 +43,58 @@ SimpleDataPacketProtocol::~SimpleDataPacketProtocol()
 }
 
 std::vector<SimpleDataPacketProtocol::DataPacket>
-SimpleDataPacketProtocol::processData(std::vector<char> data)
+SimpleDataPacketProtocol::processData(const std::vector<char> &data)
 {
-	if (data.size() > 0) {
-		// Add data recieved to the end of buffer.
-		buffer.insert(buffer.end(), data.data(),
-			      data.data() + data.size());
-	}
+    std::lock_guard<std::mutex> lock(mutex);
+    if (failed)
+        throw std::runtime_error("Portal parser requires a new connection");
 
-	auto headerLength = sizeof(_PortalFrame);
-
-	auto packets = std::vector<DataPacket>();
-
-	while (buffer.size() >= headerLength) {
-
-		// Read the portal frame out
-		_PortalFrame frame;
-
-		memcpy(&frame, &buffer[0], sizeof(_PortalFrame));
-		frame.version = ntohl(frame.version);
-		frame.type = ntohl(frame.type);
-		frame.tag = ntohl(frame.tag);
-		frame.payloadSize = ntohl(frame.payloadSize);
-
-		if (headerLength + frame.payloadSize > buffer.size()) {
-			// We don't yet have all of the payload in the buffer yet.
-			break;
-		}
-
-		std::vector<char>::const_iterator first =
-			buffer.begin() + sizeof(_PortalFrame);
-		std::vector<char>::const_iterator last = buffer.begin() +
-							 sizeof(_PortalFrame) +
-							 frame.payloadSize;
-		std::vector<char> newVec(first, last);
-
-		auto packet = DataPacket();
-		packet.version = frame.version;
-		packet.type = frame.type;
-		packet.tag = frame.tag;
-		packet.data = newVec;
-
-		packets.push_back(packet);
-
-		// Remove the data from buffer
-		buffer.erase(buffer.begin(), buffer.begin() +
-						     sizeof(_PortalFrame) +
-						     frame.payloadSize);
-	}
-
-	return packets;
+    constexpr size_t headerLength = sizeof(PortalFrame);
+    std::vector<DataPacket> packets;
+    size_t offset = 0;
+    // Buffer one frame at a time. Even a large or concatenated input cannot
+    // grow the retained buffer beyond MAX_PAYLOAD_SIZE plus its header.
+    while (offset < data.size()) {
+        const auto appendUntil = [&](size_t target) {
+            const size_t count = std::min(target - buffer.size(), data.size() - offset);
+            buffer.insert(buffer.end(), data.begin() + offset, data.begin() + offset + count);
+            offset += count;
+        };
+        if (buffer.size() < headerLength) {
+            appendUntil(headerLength);
+            if (buffer.size() < headerLength)
+                break;
+        }
+        PortalFrame frame;
+        memcpy(&frame, buffer.data(), headerLength);
+        frame.version = ntohl(frame.version);
+        frame.type = ntohl(frame.type);
+        frame.tag = ntohl(frame.tag);
+        frame.payloadSize = ntohl(frame.payloadSize);
+        if (frame.payloadSize > MAX_PAYLOAD_SIZE) {
+            buffer.clear();
+            failed = true;
+            throw std::runtime_error("Portal payload exceeds 16 MiB limit");
+        }
+        const size_t frameSize = headerLength + size_t(frame.payloadSize);
+        appendUntil(frameSize);
+        if (buffer.size() < frameSize)
+            break;
+        // Version and control types are intentionally preserved: the mobile
+        // app's supported values are not specified by this repository.
+        DataPacket packet{frame.version, frame.type, frame.tag, {}};
+        packet.data.assign(buffer.begin() + headerLength, buffer.end());
+        packets.push_back(std::move(packet));
+        buffer.clear();
+    }
+    return packets;
 }
 
 void SimpleDataPacketProtocol::reset()
 {
-	buffer.clear();
+    std::lock_guard<std::mutex> lock(mutex);
+    buffer.clear();
+    failed = false;
 }
 
-}
+} // namespace portal

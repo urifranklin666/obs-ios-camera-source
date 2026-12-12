@@ -36,7 +36,7 @@ static enum AVPixelFormat select_hardware_format(AVCodecContext *context,
             return *format;
     }
 
-    return formats[0];
+    return AV_PIX_FMT_NONE;
 }
 
 static int ffmpeg_decode_init_internal(struct ffmpeg_decode *decode,
@@ -70,18 +70,33 @@ static int ffmpeg_decode_init_internal(struct ffmpeg_decode *decode,
             }
         }
 
-        if (configuration &&
-            av_hwdevice_ctx_create(&decode->hardware_device, hardware_type,
-                                   NULL, NULL, 0) >= 0)
-        {
-            decode->hardware_device_type = hardware_type;
-            decode->hardware_active = true;
-            decode->decoder->opaque = decode;
-            decode->decoder->get_format = select_hardware_format;
-            decode->decoder->hw_device_ctx =
-                av_buffer_ref(decode->hardware_device);
+        if (!configuration) {
+            ffmpeg_decode_free(decode);
+            return AVERROR(ENOSYS);
+        }
+        ret = av_hwdevice_ctx_create(&decode->hardware_device, hardware_type,
+                                     NULL, NULL, 0);
+        if (ret < 0) {
+            ffmpeg_decode_free(decode);
+            return ret;
+        }
+        decode->hardware_device_type = hardware_type;
+        decode->hardware_active = true;
+        decode->decoder->opaque = decode;
+        decode->decoder->get_format = select_hardware_format;
+        decode->decoder->hw_device_ctx = av_buffer_ref(decode->hardware_device);
+        if (!decode->decoder->hw_device_ctx) {
+            ffmpeg_decode_free(decode);
+            return AVERROR(ENOMEM);
         }
     }
+
+    decode->decoder->pkt_timebase = (AVRational){1, 1000000000};
+    decode->decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    // H.264 hardware accelerators need packet-level picture finalization;
+    // CHUNKS waits for software macroblock progress that hardware never sets.
+    if (!(decode->hardware_active && id == AV_CODEC_ID_H264))
+        decode->decoder->flags2 |= AV_CODEC_FLAG2_CHUNKS;
 
     ret = avcodec_open2(decode->decoder, decode->codec, NULL);
     if (ret < 0)
@@ -96,7 +111,8 @@ static int ffmpeg_decode_init_internal(struct ffmpeg_decode *decode,
 #endif
 
     decode->decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    decode->decoder->flags2 = AV_CODEC_FLAG2_CHUNKS;
+    if (!(decode->hardware_active && id == AV_CODEC_ID_H264))
+        decode->decoder->flags2 |= AV_CODEC_FLAG2_CHUNKS;
 
     return 0;
 }
@@ -162,9 +178,11 @@ enum AVCodecID ffmpeg_detect_video_codec(const uint8_t *data, size_t size)
 
         /* Parameter-set NAL units identify the codec without guessing from
          * slice data, whose type values can overlap between H.264 and HEVC. */
-        if (hevc_type >= 32 && hevc_type <= 34)
+        if (header + 1 < size && !(data[header] & 1) &&
+            !(data[header + 1] & 0xf8) && (data[header + 1] & 7) &&
+            hevc_type >= 32 && hevc_type <= 34)
             return AV_CODEC_ID_HEVC;
-        if (h264_type == 7 || h264_type == 8)
+        if (h264_type == 7 || (h264_type == 8 && (data[header] & 0x60) == 0x60))
             return AV_CODEC_ID_H264;
     }
 

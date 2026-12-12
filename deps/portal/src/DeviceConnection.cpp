@@ -90,7 +90,7 @@ bool DeviceConnection::disconnect()
 
 bool DeviceConnection::send(std::vector<char> data)
 {
-    return channel->send(data);
+    return channel && channel->send(data);
 }
 
 void DeviceConnection::channelDidChangeState(Channel::State state)

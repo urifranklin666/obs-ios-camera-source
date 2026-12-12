@@ -22,6 +22,8 @@
 #include "VideoDecoder.h"
 #include "ffmpeg-decode.h"
 #include "Queue.hpp"
+#include "AudioClock.hpp"
+#include "DecoderStatus.hpp"
 #include "Thread.hpp"
 
 class AudioDecoder
@@ -48,6 +50,7 @@ public:
     ~FFMpegAudioDecoder();
     
     void Init() override;
+    DecoderStatus status();
     
     void Input(std::vector<char> packet, int type, int tag) override;
     
@@ -63,7 +66,10 @@ private:
     
     void processPacketItem(PacketItem *packetItem);
     
-    WorkQueue<PacketItem *> mQueue;
+    PacketQueue mQueue{512, 4 * 1024 * 1024};
+    AudioClock clock;
+    uint64_t generation = 0;
+    uint64_t decodedFrames = 0;
     
     obs_source_audio audio_frame;
     

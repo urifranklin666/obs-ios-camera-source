@@ -40,11 +40,10 @@ void FFMpegAudioDecoder::Init()
 
 void FFMpegAudioDecoder::Flush()
 {
-    while (mQueue.size() > 0) {
-        auto *item = mQueue.remove();
-        delete item;
-    }
     std::lock_guard<std::mutex> lock(mMutex);
+    mQueue.clear();
+    generation = mQueue.generation();
+    clock.reset();
     ffmpeg_decode_flush(audio_decoder);
 }
 
@@ -62,14 +61,29 @@ void FFMpegAudioDecoder::Shutdown()
 void FFMpegAudioDecoder::Input(std::vector<char> packet, int type, int tag)
 {
     // Create a new packet item and enqueue it.
-    PacketItem *item = new PacketItem(packet, type, tag);
-    this->mQueue.add(item);
+    if (type == 102 && !packet.empty())
+        mQueue.add(std::move(packet), type, tag, os_gettime_ns());
 }
 
 void FFMpegAudioDecoder::processPacketItem(PacketItem *packetItem)
 {
     std::lock_guard<std::mutex> lock(mMutex);
-    uint64_t cur_time = os_gettime_ns();
+    if (packetItem->generation != mQueue.generation()) {
+        mQueue.recordDrop();
+        return;
+    }
+    const auto now = os_gettime_ns();
+    if (now > packetItem->arrival_ns && now - packetItem->arrival_ns > 500000000ULL) {
+        clock.reset();
+        ffmpeg_decode_flush(audio_decoder);
+        mQueue.recordDrop();
+        return;
+    }
+    if (generation != packetItem->generation) {
+        generation = packetItem->generation;
+        clock.reset();
+        ffmpeg_decode_flush(audio_decoder);
+    }
 
     if (!ffmpeg_decode_valid(audio_decoder))
     {
@@ -80,13 +94,12 @@ void FFMpegAudioDecoder::processPacketItem(PacketItem *packetItem)
         }
     }
 
-    auto packet = packetItem->getPacket();
+    const auto &packet = packetItem->getPacket();
     unsigned char *data = (unsigned char *)packet.data();
 
     if (packetItem->getType() == 102) {
 
         bool first = true;
-        bool emitted = false;
         bool got_output = false;
         do {
             bool success = ffmpeg_decode_audio(
@@ -95,12 +108,16 @@ void FFMpegAudioDecoder::processPacketItem(PacketItem *packetItem)
             first = false;
             if (!success) {
                 blog(LOG_WARNING, "Error decoding audio packet");
+                clock.reset();
+                ffmpeg_decode_flush(audio_decoder);
+                mQueue.recordDrop();
                 return;
             }
             if (got_output && source != NULL) {
-                audio_frame.timestamp = emitted ? os_gettime_ns() : cur_time;
+                audio_frame.timestamp = clock.timestamp(packetItem->arrival_ns,
+                    audio_frame.frames, audio_frame.samples_per_sec);
                 obs_source_output_audio(source, &audio_frame);
-                emitted = true;
+                ++decodedFrames;
             }
         } while (got_output);
     }
@@ -110,28 +127,20 @@ void *FFMpegAudioDecoder::run() {
 
     while (shouldStop() == false) {
 
-        PacketItem *item = (PacketItem *)mQueue.remove();
+        auto item = mQueue.remove();
 
         if (item != NULL) {
-            this->processPacketItem(item);
-            delete item;
+            this->processPacketItem(item.get());
         }
 
-        // Check queue lengths
-
-        const int queueSize = mQueue.size();
-        if (queueSize > 25) {
-            blog(LOG_WARNING, "Audio Decoding queue overloaded. %d frames behind. Please use a lower quality setting.", queueSize);
-
-            if (queueSize > 25) {
-                while (mQueue.size() > 5) {
-                    PacketItem *item = (PacketItem *)mQueue.remove();
-                    if (item != NULL) {
-                        delete item;
-                    }
-                }
-            }
-        }
     }
     return NULL;
+}
+
+DecoderStatus FFMpegAudioDecoder::status()
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto queue = mQueue.snapshot();
+    return {"software", "aac", decodedFrames, mQueue.droppedPackets(),
+            queue.count, queue.bytes, queue.oldest_ns, false};
 }

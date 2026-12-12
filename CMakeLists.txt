@@ -267,37 +267,7 @@ set(obs-ios-camera-source_HEADERS
 	src/DeviceApplicationConnectionController.hpp
 )
 
-if(APPLE)
-
-	message("Linking Video Toolbox")
-
-	find_library(AVFOUNDATION AVFoundation)
-	find_library(COCOA Cocoa)
-	find_library(COREFOUNDATION CoreFoundation)
-	find_library(COREMEDIA CoreMedia)	
-	find_library(COREVIDEO CoreVideo)
-	find_library(COREMEDIAIO CoreMediaIO)
-	find_library(VIDEOTOOLBOX VideoToolbox)
-
-	include_directories(${AVFOUNDATION}
-		${COCOA}
-		${COREFOUNDATION}
-		${COREMEDIA}
-		${COREVIDEO}
-		${COREMEDIAIO}
-		${VIDEOTOOLBOX}
-		${COCOA})
-
-	list(APPEND obs-ios-camera-source_SOURCES
-		src/VideoToolboxVideoDecoder.cpp)
-	
-	list(APPEND obs-ios-camera-source_HEADERS
-		src/VideoToolboxVideoDecoder.h)
-
-	add_definitions(-fobjc-arc)
-
-
-endif()
+# Hardware decoding on every platform uses FFmpeg's shared decoder path.
 
 # --- Platform-independent build settings ---
 add_library(obs-ios-camera-source MODULE 
@@ -438,15 +408,7 @@ if(APPLE)
 	set(CMAKE_C_FLAGS "-Wall -Wextra -Wno-unused-function -Werror-implicit-function-declaration -Wno-missing-braces -Wno-missing-field-initializers ${CMAKE_C_FLAGS} -std=gnu99 -fno-strict-aliasing")
 	
 	set_target_properties(obs-ios-camera-source PROPERTIES PREFIX "")
-	target_link_libraries(obs-ios-camera-source "${OBS_FRONTEND_LIB}"
-		${AVFOUNDATION}
-		${COCOA}
-		${COREFOUNDATION}
-		${COREMEDIA}
-		${COREVIDEO}
-		${COREMEDIAIO}
-		${VIDEOTOOLBOX}
-		${COCOA})
+
 endif()
 # -- End of section --
 
@@ -475,6 +437,63 @@ if(LINUX_BUILD)
 		COMMENT "Installing obs-ios-camera-source for the current user")
 
 	if(BUILD_TESTING)
+        find_package(Threads REQUIRED)
+        add_executable(queue-test tests/queue.cpp)
+        target_include_directories(queue-test PRIVATE src)
+        target_link_libraries(queue-test PRIVATE Threads::Threads)
+        add_test(NAME queue COMMAND queue-test)
+
+        add_executable(channel-shutdown-test
+            tests/channel-shutdown.cpp deps/portal/src/Channel.cpp)
+        target_include_directories(channel-shutdown-test PRIVATE deps/portal/src)
+        target_link_libraries(channel-shutdown-test PRIVATE
+            Threads::Threads PkgConfig::USBMUXD)
+        add_test(NAME channel-shutdown COMMAND channel-shutdown-test)
+        add_executable(protocol-test tests/protocol.cpp deps/portal/src/Protocol.cpp)
+        target_include_directories(protocol-test PRIVATE deps/portal/src)
+        target_link_libraries(protocol-test PRIVATE Threads::Threads)
+        add_test(NAME protocol COMMAND protocol-test)
+
+        add_executable(media-test tests/media.cpp)
+        target_include_directories(media-test PRIVATE src)
+        target_link_libraries(media-test PRIVATE Threads::Threads)
+        add_test(NAME media COMMAND media-test)
+
+        add_executable(reconnect-test tests/reconnect.cpp
+            src/DeviceApplicationConnectionController.cpp)
+        target_include_directories(reconnect-test PRIVATE src)
+        target_link_libraries(reconnect-test PRIVATE portal OBS::libobs PkgConfig::FFMPEG Threads::Threads)
+        add_test(NAME reconnect COMMAND reconnect-test)
+        set_tests_properties(reconnect PROPERTIES TIMEOUT 15)
+
+        add_executable(video-decode-test tests/video-decode.cpp src/ffmpeg-decode.c)
+        target_include_directories(video-decode-test PRIVATE src)
+        target_link_libraries(video-decode-test PRIVATE OBS::libobs PkgConfig::FFMPEG)
+        add_test(NAME video-decode-h264 COMMAND video-decode-test h264)
+        add_test(NAME video-decode-hevc COMMAND video-decode-test hevc)
+        add_test(NAME video-nal-h264 COMMAND video-decode-test h264 nal)
+        add_test(NAME video-nal-hevc COMMAND video-decode-test hevc nal)
+        set_tests_properties(video-decode-h264 video-decode-hevc video-nal-h264 video-nal-hevc
+            PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+
+        option(ENABLE_CUDA_TESTS "Run video tests requiring a compatible NVIDIA GPU" OFF)
+        if(ENABLE_CUDA_TESTS)
+            add_test(NAME video-cuda-h264 COMMAND video-decode-test h264 cuda)
+            add_test(NAME video-cuda-nal-h264 COMMAND video-decode-test h264 cuda-nal)
+            add_test(NAME video-cuda-hevc COMMAND video-decode-test hevc cuda)
+            add_test(NAME video-cuda-nal-hevc COMMAND video-decode-test hevc cuda-nal)
+            set_tests_properties(video-cuda-h264 video-cuda-nal-h264 video-cuda-hevc video-cuda-nal-hevc
+                PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+        endif()
+
+        add_executable(audio-decode-test tests/audio-decode.cpp src/ffmpeg-decode.c)
+        target_include_directories(audio-decode-test PRIVATE src)
+        target_link_libraries(audio-decode-test PRIVATE OBS::libobs PkgConfig::FFMPEG)
+        add_test(NAME audio-decode COMMAND audio-decode-test)
+        set_tests_properties(audio-decode PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
+
+        set_tests_properties(queue channel-shutdown protocol media PROPERTIES TIMEOUT 15)
+
 		add_executable(codec-detection-test
 			tests/codec-detection.c
 			src/ffmpeg-decode.c)
